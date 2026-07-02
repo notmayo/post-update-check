@@ -1,0 +1,484 @@
+#!/usr/bin/env bash
+set -u
+
+PASS=0
+WARN=0
+FAIL=0
+
+passed=()
+warnings=()
+failures=()
+
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/post-update-check/config"
+
+CRITICAL_MODULES=""
+CRITICAL_MODULES_ARE_FAILURES=true
+ALLOW_SYSTEMD_JOURNAL_GID_MISMATCH=true
+ALLOW_NEW_LG4FF_HID_LOGITECH_OVERRIDE=true
+
+if [[ -f "$CONFIG_FILE" ]]; then
+  # shellcheck source=/dev/null
+  source "$CONFIG_FILE"
+fi
+
+say() {
+  printf "\n\033[1m%s\033[0m\n" "$1"
+}
+
+info() {
+  printf "  %s\n" "$1"
+}
+
+ok() {
+  printf "  \033[32m[OK]\033[0m %s\n" "$1"
+  passed+=("$1")
+  PASS=$((PASS + 1))
+}
+
+warn() {
+  printf "  \033[33m[WARN]\033[0m %s\n" "$1"
+  warnings+=("$1")
+  WARN=$((WARN + 1))
+}
+
+fail() {
+  printf "  \033[31m[FAIL]\033[0m %s\n" "$1"
+  failures+=("$1")
+  FAIL=$((FAIL + 1))
+}
+
+have_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+detect_installed_kernels() {
+  find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort -V
+}
+
+kernel_pkg_for_release() {
+  local kernel_rel="$1"
+  cat "/usr/lib/modules/$kernel_rel/pkgbase" 2>/dev/null || echo "unknown"
+}
+
+check_dkms_override() {
+  local kernel_rel="$1"
+  local module_name="$2"
+  local expected_path_fragment="$3"
+
+  local output
+  output="$(modprobe -S "$kernel_rel" -n -v "$module_name" 2>/dev/null || true)"
+
+  echo "$output" | grep -q "$expected_path_fragment"
+}
+
+check_package_integrity() {
+  local pkg="$1"
+  local label="$2"
+
+  if ! pacman -Q "$pkg" >/dev/null 2>&1; then
+    warn "$label package is not installed: $pkg"
+    return
+  fi
+
+  local output
+  output="$(sudo pacman -Qkk "$pkg" 2>&1)"
+  echo "$output" | sed 's/^/    /'
+
+  if echo "$output" | grep -q "0 altered files"; then
+    ok "$label package files are intact: $pkg"
+
+  elif [[ "$pkg" == "systemd" ]] &&
+       [[ "${ALLOW_SYSTEMD_JOURNAL_GID_MISMATCH}" == "true" ]] &&
+       echo "$output" | grep -q "/var/log/journal (GID mismatch)" &&
+       ! echo "$output" | grep -qi "No such file or directory"; then
+    ok "systemd only reports /var/log/journal GID mismatch; harmless runtime state"
+
+  elif echo "$output" | grep -qi "No such file or directory"; then
+    warn "$label package has missing files: $pkg"
+
+  else
+    warn "$label package has altered files: $pkg"
+  fi
+}
+
+check_kernel_package_integrity() {
+  local kernel_rel="$1"
+  local pkgbase="$2"
+
+  if [[ "$pkgbase" == "unknown" ]]; then
+    warn "Could not determine package base for kernel $kernel_rel"
+    return
+  fi
+
+  if ! pacman -Q "$pkgbase" >/dev/null 2>&1; then
+    warn "Kernel package is not installed according to pacman: $pkgbase"
+    return
+  fi
+
+  info "Checking $pkgbase for kernel $kernel_rel..."
+
+  local output
+  output="$(sudo pacman -Qkk "$pkgbase" 2>&1)"
+  echo "$output" | sed 's/^/    /'
+
+  if echo "$output" | grep -q "0 altered files"; then
+    ok "$pkgbase package files are intact"
+
+  elif [[ "${ALLOW_NEW_LG4FF_HID_LOGITECH_OVERRIDE}" == "true" ]] &&
+       echo "$output" | grep -q "hid-logitech.ko.zst (No such file or directory)" &&
+       check_dkms_override "$kernel_rel" "hid-logitech" "updates/dkms/hid-logitech.ko.zst"; then
+    ok "$pkgbase missing stock hid-logitech, but DKMS replacement is active for $kernel_rel"
+
+  elif echo "$output" | grep -qi "No such file or directory"; then
+    warn "$pkgbase has missing files; review above"
+
+  else
+    warn "$pkgbase has altered files; review above"
+  fi
+}
+
+check_nvidia_packages() {
+  local nvidia_pkgs
+  nvidia_pkgs="$(pacman -Qq | grep -E '^(nvidia|nvidia-open|nvidia-dkms|linux.*nvidia)' || true)"
+
+  if [[ -z "$nvidia_pkgs" ]]; then
+    info "No NVIDIA package detected; skipping NVIDIA package integrity check"
+    return
+  fi
+
+  while read -r pkg; do
+    [[ -z "$pkg" ]] && continue
+    info "Checking NVIDIA-related package: $pkg"
+    check_package_integrity "$pkg" "NVIDIA-related"
+  done <<< "$nvidia_pkgs"
+}
+
+gpu_info() {
+  lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' || true
+}
+
+check_amd_graphics_if_used() {
+  local gpus="$1"
+
+  if ! echo "$gpus" | grep -qiE 'amd|ati|advanced micro devices'; then
+    return
+  fi
+
+  local amd_loaded=0
+  local amd_stack_installed=0
+
+  lsmod | grep -qE '^amdgpu|^radeon' && amd_loaded=1
+  pacman -Q mesa vulkan-radeon linux-firmware-amdgpu >/dev/null 2>&1 && amd_stack_installed=1
+
+  if (( amd_loaded == 0 && amd_stack_installed == 0 )); then
+    info "AMD GPU/iGPU detected, but AMD graphics stack does not appear active; skipping AMD warnings"
+    return
+  fi
+
+  info "AMD graphics stack appears active/installed; checking AMD packages"
+
+  for pkg in mesa linux-firmware-amdgpu; do
+    if pacman -Q "$pkg" >/dev/null 2>&1; then
+      check_package_integrity "$pkg" "AMD graphics"
+    else
+      warn "AMD graphics package missing: $pkg"
+    fi
+  done
+
+  for pkg in vulkan-radeon lib32-mesa lib32-vulkan-radeon; do
+    if pacman -Q "$pkg" >/dev/null 2>&1; then
+      check_package_integrity "$pkg" "AMD gaming graphics"
+    else
+      info "Optional AMD gaming package not installed: $pkg"
+    fi
+  done
+}
+
+check_intel_graphics_if_used() {
+  local gpus="$1"
+
+  if ! echo "$gpus" | grep -qiE 'intel'; then
+    return
+  fi
+
+  local intel_loaded=0
+  local intel_stack_installed=0
+
+  lsmod | grep -qE '^i915|^xe' && intel_loaded=1
+  pacman -Q mesa vulkan-intel linux-firmware-intel >/dev/null 2>&1 && intel_stack_installed=1
+
+  if (( intel_loaded == 0 && intel_stack_installed == 0 )); then
+    info "Intel GPU/iGPU detected, but Intel graphics stack does not appear active; skipping Intel warnings"
+    return
+  fi
+
+  info "Intel graphics stack appears active/installed; checking Intel packages"
+
+  for pkg in mesa linux-firmware-intel; do
+    if pacman -Q "$pkg" >/dev/null 2>&1; then
+      check_package_integrity "$pkg" "Intel graphics"
+    else
+      warn "Intel graphics package missing: $pkg"
+    fi
+  done
+
+  for pkg in vulkan-intel lib32-mesa lib32-vulkan-intel; do
+    if pacman -Q "$pkg" >/dev/null 2>&1; then
+      check_package_integrity "$pkg" "Intel gaming graphics"
+    else
+      info "Optional Intel gaming package not installed: $pkg"
+    fi
+  done
+}
+
+check_graphics_stack() {
+  local gpus
+  gpus="$(gpu_info)"
+
+  if [[ -z "$gpus" ]]; then
+    warn "Could not detect GPU via lspci"
+    return
+  fi
+
+  echo "$gpus" | sed 's/^/    /'
+
+  if echo "$gpus" | grep -qi 'nvidia'; then
+    info "NVIDIA GPU detected; checking NVIDIA package stack"
+    check_nvidia_packages
+  else
+    info "No NVIDIA GPU detected; skipping NVIDIA package check"
+  fi
+
+  check_amd_graphics_if_used "$gpus"
+  check_intel_graphics_if_used "$gpus"
+
+  if grep -qsE 'nomodeset|vga=' /proc/cmdline; then
+    warn "Kernel command line contains nomodeset or vga=; this can break graphics KMS"
+  else
+    ok "Kernel command line does not contain nomodeset/vga="
+  fi
+}
+
+check_dkms_status() {
+  if ! have_cmd dkms; then
+    info "dkms command not found; skipping DKMS check"
+    return
+  fi
+
+  local output
+  output="$(dkms status 2>&1)"
+  echo "$output" | sed 's/^/    /'
+
+  if echo "$output" | grep -qiE "bad|error|failed|broken"; then
+    warn "DKMS reports possible problems"
+  else
+    ok "DKMS status does not show obvious failures"
+  fi
+}
+
+check_critical_modules() {
+  if [[ -z "${CRITICAL_MODULES:-}" ]]; then
+    info "No user-defined critical modules configured"
+    return
+  fi
+
+  for kernel_rel in $(detect_installed_kernels); do
+    info "Checking user-defined critical modules for kernel $kernel_rel"
+
+    for module in $CRITICAL_MODULES; do
+      local output
+      output="$(modprobe -S "$kernel_rel" -n -v "$module" 2>&1 || true)"
+
+      if echo "$output" | grep -qE 'insmod|builtin'; then
+        ok "critical module resolves for $kernel_rel: $module"
+        echo "$output" | sed 's/^/    /'
+      else
+        if [[ "${CRITICAL_MODULES_ARE_FAILURES}" == "true" ]]; then
+          fail "critical module does not resolve for $kernel_rel: $module"
+        else
+          warn "critical module does not resolve for $kernel_rel: $module"
+        fi
+        echo "$output" | sed 's/^/    /'
+      fi
+    done
+  done
+}
+
+check_common_boot_files() {
+  local files
+
+  files="$(sudo find /boot -maxdepth 1 -type f \
+    \( -name 'vmlinuz-*' -o -name 'initramfs-*.img' -o -name '*.efi' \) \
+    -print 2>/dev/null)"
+
+  if [[ -n "$files" ]]; then
+    ok "boot contains kernel/initramfs files"
+    echo "$files" | xargs -r sudo ls -lh
+  else
+    fail "no kernel/initramfs files found in /boot"
+  fi
+}
+
+check_boot_files_systemd_boot() {
+  if ! have_cmd bootctl; then
+    warn "bootctl not found; skipping systemd-boot check"
+    return
+  fi
+
+  local bootctl_output
+  bootctl_output="$(sudo bootctl status 2>&1)"
+
+  echo "$bootctl_output" | sed -n '/Default Boot Loader Entry:/,$p' | sed 's/^/    /'
+
+  local entry_id
+  entry_id="$(echo "$bootctl_output" | awk '/^[[:space:]]*id:/ {print $2; exit}')"
+
+  if [[ -z "$entry_id" ]]; then
+    warn "Could not detect default systemd-boot entry"
+    return
+  fi
+
+  local entry_file="/boot/loader/entries/$entry_id"
+
+  if ! sudo test -f "$entry_file"; then
+    fail "Default boot entry file is missing: $entry_file"
+    return
+  fi
+
+  local linux_path
+  local initrd_path
+
+  linux_path="$(sudo awk '/^[[:space:]]*linux[[:space:]]/ {print $2; exit}' "$entry_file")"
+  initrd_path="$(sudo awk '/^[[:space:]]*initrd[[:space:]]/ {print $2; exit}' "$entry_file")"
+
+  linux_path="/boot/${linux_path#/boot/}"
+  initrd_path="/boot/${initrd_path#/boot/}"
+
+  if sudo test -f "$linux_path"; then
+    ok "default boot kernel exists: $linux_path"
+  else
+    fail "default boot kernel is missing: $linux_path"
+  fi
+
+  if sudo test -f "$initrd_path"; then
+    ok "default boot initramfs exists: $initrd_path"
+  else
+    fail "default boot initramfs is missing: $initrd_path"
+  fi
+
+  sudo ls -lh "$linux_path" "$initrd_path" 2>/dev/null || true
+}
+
+show_versions() {
+  info "Kernel package versions:"
+
+  for kernel_rel in $(detect_installed_kernels); do
+    local pkgbase
+    pkgbase="$(kernel_pkg_for_release "$kernel_rel")"
+
+    if [[ "$pkgbase" != "unknown" ]] && pacman -Q "$pkgbase" >/dev/null 2>&1; then
+      pacman -Q "$pkgbase" | sed "s/^/    $kernel_rel -> /"
+    else
+      printf "    %s -> %s\n" "$kernel_rel" "$pkgbase"
+    fi
+  done
+
+  info "Core boot/update packages:"
+  pacman -Q systemd mkinitcpio 2>/dev/null | sed 's/^/    /' || true
+
+  info "Graphics packages:"
+  pacman -Qq | grep -E '^(nvidia|nvidia-open|nvidia-dkms|linux.*nvidia|mesa|vulkan-radeon|vulkan-intel|lib32-mesa|lib32-vulkan-radeon|lib32-vulkan-intel|linux-firmware-(nvidia|amdgpu|intel))' | while read -r pkg; do
+    pacman -Q "$pkg" 2>/dev/null | sed 's/^/    /'
+  done || true
+
+  ok "Displayed critical package versions"
+}
+
+say "Arch / CachyOS post-update boot check"
+
+info "Config: ${CONFIG_FILE}"
+info "This checks common issues after a large system update:"
+info "- installed kernel package integrity"
+info "- graphics stack packages"
+info "- initramfs generation"
+info "- bootloader/default boot entry"
+info "- boot files"
+info "- DKMS module status"
+info "- user-defined critical modules"
+info "- critical installed versions"
+
+say "1. Detecting installed kernels"
+
+kernels="$(detect_installed_kernels)"
+
+if [[ -z "$kernels" ]]; then
+  fail "No installed kernel module directories found under /usr/lib/modules"
+else
+  echo "$kernels" | sed 's/^/    /'
+  ok "Detected installed kernel module trees"
+fi
+
+say "2. Checking kernel package integrity"
+
+for kernel_rel in $kernels; do
+  pkgbase="$(kernel_pkg_for_release "$kernel_rel")"
+  check_kernel_package_integrity "$kernel_rel" "$pkgbase"
+done
+
+say "3. Checking graphics stack"
+
+check_graphics_stack
+
+say "4. Checking systemd and mkinitcpio"
+
+check_package_integrity "systemd" "systemd"
+check_package_integrity "mkinitcpio" "mkinitcpio"
+
+say "5. Rebuilding initramfs"
+
+info "This verifies boot images can be generated successfully."
+
+if sudo mkinitcpio -P; then
+  ok "initramfs rebuilt successfully"
+else
+  fail "initramfs rebuild failed; do not reboot until fixed"
+fi
+
+say "6. Checking boot files"
+
+check_common_boot_files
+
+say "7. Checking systemd-boot"
+
+check_boot_files_systemd_boot
+
+say "8. Checking DKMS"
+
+check_dkms_status
+
+say "9. Checking user-defined critical modules"
+
+check_critical_modules
+
+say "10. Installed critical versions"
+
+show_versions
+
+say "Summary"
+
+printf "  \033[32mPassed:\033[0m   %s\n" "$PASS"
+printf "  \033[33mWarnings:\033[0m %s\n" "$WARN"
+printf "  \033[31mFailures:\033[0m %s\n" "$FAIL"
+
+if (( FAIL > 0 )); then
+  printf "\n\033[31mResult: NOT SAFE TO REBOOT YET\033[0m\n"
+  printf "Fix the failure(s) above before rebooting.\n"
+  exit 2
+elif (( WARN > 0 )); then
+  printf "\n\033[33mResult: May be safe to reboot, but review warnings.\033[0m\n"
+  printf "Warnings are not always boot-breaking, but read them before rebooting.\n"
+  exit 1
+else
+  printf "\n\033[32mResult: Safe to reboot!\033[0m\n"
+  exit 0
+fi
