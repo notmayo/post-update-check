@@ -1,0 +1,16 @@
+# post-update-check config
+
+# Space-separated kernel modules that matter to you.
+# These are checked against installed target kernels, not just the running kernel.
+# Examples:
+# CRITICAL_MODULES="evdi"
+# CRITICAL_MODULES="evdi hid-logitech vboxdrv zfs"
+CRITICAL_MODULES=""
+
+# true = missing critical modules fail the script
+# false = missing critical modules only warn
+CRITICAL_MODULES_ARE_FAILURES=true
+
+# Allow expected local/runtime state differences
+ALLOW_SYSTEMD_JOURNAL_GID_MISMATCH=true
+ALLOW_NEW_LG4FF_HID_LOGITECH_OVERRIDE=true

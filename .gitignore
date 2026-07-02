@@ -1,0 +1,106 @@
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.zed/
+
+# Logs
+*.log
+logs/
+*.out
+*.err
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+*.secret
+*.secrets
+secrets/
+config.local.*
+*.local
+
+# SSH / keys / certs
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Node / JS
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+
+# Package manager locks
+# Usually keep these committed for apps.
+# Uncomment if this is just throwaway scripting.
+# package-lock.json
+# yarn.lock
+# pnpm-lock.yaml
+
+# Docker / local runtime
+docker-compose.override.yml
+compose.override.yml
+*.pid
+
+# Archives / generated files
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.bak
+*.tmp
+tmp/
+temp/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraform.lock.hcl
+
+# Ansible
+*.retry
+.vault_pass
+vault-password*
+
+# Home Assistant / ESPHome-ish local generated data
+.storage/
+.esphome/
+secrets.yaml
+known_devices.yaml
+deps/
